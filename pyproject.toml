@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "optimiz"
+version = "0.1.0"
+description = "Бенчмарки методов оптимизации для научных задач: PINN (Лейн — Эмден), классификация MAGIC, космология сверхновых"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.4",
+    "numpy",
+    "matplotlib",
+    "scikit-learn",
+    "schedulefree",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+optimiz-lane-emden = "optimiz.experiments.lane_emden:run_benchmark"
+optimiz-magic-muon = "optimiz.experiments.magic_muon:run_benchmark"
+optimiz-supernova = "optimiz.experiments.supernova_lagrange:run_benchmark"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,130 +1,28 @@
+"""Бенчмарк космологии сверхновых: AdamW, L-BFGS и Augmented Lagrangian (KKT).
+
+Ограничение плоской Вселенной ``Omega_m + Omega_Lambda = 1`` выполняется
+методом расширенной функции Лагранжа; проверяется условие стационарности KKT.
+"""
+
+from __future__ import annotations
+
 import time
-import urllib.request
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
-torch.set_default_dtype(torch.float64)
+from ..config import get_device, use_double_precision
+from ..plotting import save_figure, style_grid
+from ..problems.supernova import chi2_loss, distance_modulus_model, load_supernova_data
+from ..reporting import print_table
+
+_FIG_PATH = "figures/supernova_lagrange_benchmark.png"
 
 
-# ---------------------------------------------------------------------------
-# 1. Загрузка реального каталога сверхновых типа Ia (Union 2.1, 580 объектов)
-# ---------------------------------------------------------------------------
-def load_supernova_data():
-    url = "https://supernova.lbl.gov/Union/figures/SCPUnion2.1_mu_vs_z.txt"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            lines = resp.read().decode("utf-8").splitlines()
-
-        z_list, mu_list, err_list = [], [], []
-        for line in lines:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split()
-            z_list.append(float(parts[1]))
-            mu_list.append(float(parts[2]))
-            err_list.append(float(parts[3]))
-
-        z = np.array(z_list, dtype=np.float64)
-        mu = np.array(mu_list, dtype=np.float64)
-        sigma = np.array(err_list, dtype=np.float64)
-        source_name = f"Каталог SCP Union 2.1 ({len(z)} сверхновых Ia)"
-    except Exception:
-        # Резервный набор, повторяющий статистику и шум каталога Union 2.1
-        rng = np.random.default_rng(42)
-        z = np.sort(
-            np.concatenate(
-                [rng.uniform(0.015, 0.15, 180), rng.uniform(0.15, 1.41, 400)]
-            )
-        )
-        sigma = rng.uniform(0.10, 0.35, size=len(z))
-        # Истинная модель с лёгким смещением от плоского мира для демонстрации lambda*
-        om_true, ol_true, m_true = 0.278, 0.725, 43.16
-        ok_true = 1.0 - om_true - ol_true
-        s_grid = np.linspace(0.0, 1.0, 500)[None, :]
-        zp = z[:, None] * s_grid
-        ez = np.sqrt(om_true * (1 + zp) ** 3 + ok_true * (1 + zp) ** 2 + ol_true)
-        chi = np.trapezoid(1.0 / ez, s_grid, axis=1) * z
-        mu_clean = 5.0 * np.log10((1.0 + z) * chi) + m_true
-        mu = mu_clean + rng.normal(0.0, sigma)
-        source_name = f"Синтетический аналог Union 2.1 ({len(z)} сверхновых Ia)"
-
-    print(
-        f"Источник данных: {source_name} | Диапазон z: [{z.min():.3f}, {z.max():.3f}]\n"
-    )
-    return (
-        torch.from_numpy(z),
-        torch.from_numpy(mu),
-        torch.from_numpy(sigma),
-    )
-
-
-# ---------------------------------------------------------------------------
-# 2. Дифференцируемая космологическая модель Фридмана в PyTorch
-# ---------------------------------------------------------------------------
-S_GRID = torch.linspace(0.0, 1.0, 400)
-
-
-def distance_modulus_model(
-    z: torch.Tensor,
-    omega_m: torch.Tensor,
-    omega_l: torch.Tensor,
-    script_m: torch.Tensor,
-) -> torch.Tensor:
-    """
-    Вычисляет теоретический модуль расстояния mu(z) через дифференцируемый
-    численный интеграл torch.trapezoid с гладким переходом через плоский предел Omega_k = 0.
-    """
-    omega_k = 1.0 - omega_m - omega_l
-
-    # Сетка интегрирования z' = z * s, s in [0, 1]
-    z_prime = z.unsqueeze(1) * S_GRID.unsqueeze(0)
-    one_plus_zp = 1.0 + z_prime
-
-    e_sq = omega_m * (one_plus_zp**3) + omega_k * (one_plus_zp**2) + omega_l
-    e_z = torch.sqrt(torch.clamp(e_sq, min=1e-10))
-
-    # Сопутствующее расстояние chi(z) = int_0^z dz' / E(z')
-    chi = torch.trapezoid(1.0 / e_z, S_GRID, dim=1) * z
-
-    # Геометрический множитель кривизны S_k(chi):
-    # Вблизи Omega_k = 0 используем ряд Тейлора, чтобы избежать 0/0 в градиентах autograd
-    u = omega_k * (chi**2)
-    taylor_factor = 1.0 + u / 6.0 + (u**2) / 120.0 + (u**3) / 5040.0
-
-    abs_ok = torch.abs(omega_k)
-    safe_sqrt_ok = torch.sqrt(torch.clamp(abs_ok, min=1e-12))
-    arg = safe_sqrt_ok * chi
-    exact_factor = torch.where(
-        omega_k > 0.0,
-        torch.sinh(arg) / arg,
-        torch.sin(arg) / arg,
-    )
-    curvature_factor = torch.where(torch.abs(u) < 1e-4, taylor_factor, exact_factor)
-
-    d_l_dimless = (1.0 + z) * chi * curvature_factor
-    return 5.0 * torch.log10(torch.clamp(d_l_dimless, min=1e-12)) + script_m
-
-
-def chi2_loss(
-    z: torch.Tensor,
-    mu_obs: torch.Tensor,
-    sigma: torch.Tensor,
-    omega_m: torch.Tensor,
-    omega_l: torch.Tensor,
-    script_m: torch.Tensor,
-) -> torch.Tensor:
-    mu_pred = distance_modulus_model(z, omega_m, omega_l, script_m)
-    return 0.5 * torch.sum(((mu_pred - mu_obs) / sigma) ** 2)
-
-
-# ---------------------------------------------------------------------------
-# 3. Сравнение методов: AdamW, L-BFGS и Augmented Lagrangian (KKT)
-# ---------------------------------------------------------------------------
-def run_cosmology_benchmark():
+def run_benchmark(show: bool = True) -> None:
+    """Сравнивает безусловные и условные методы и строит графики."""
+    use_double_precision()
     z, mu_obs, sigma = load_supernova_data()
     n_sne = len(z)
     dof = n_sne - 3
@@ -233,7 +131,7 @@ def run_cosmology_benchmark():
     loss_al = chi2_loss(z, mu_obs, sigma, om_al, ol_al, m_al).item()
 
     # -----------------------------------------------------------------------
-    # 4. Проверка условий стационарности KKT и вывод сводной таблицы
+    # Проверка условий стационарности KKT и вывод сводной таблицы
     # -----------------------------------------------------------------------
     if om_al.grad is not None:
         om_al.grad.zero_()
@@ -248,46 +146,47 @@ def run_cosmology_benchmark():
     grad_h = np.array([1.0, 1.0])
     kkt_residual = np.linalg.norm(grad_L + lam * grad_h)
 
-    header = (
-        f"{'Метод оптимизации':<29} | {'Omega_m':<8} | {'Omega_L':<8} | {'Omega_k':<9} | "
-        f"{'chi2/dof':<9} | {'Множитель lambda*':<17} | {'Время, с':<8}"
-    )
-    print(header)
-    print("-" * len(header))
-
     rows = [
-        (
+        [
             "AdamW (безусловный)",
-            om_adam.item(),
-            ol_adam.item(),
-            2 * loss_adam / dof,
-            None,
-            t_adam,
-        ),
-        (
+            f"{om_adam.item():.4f}",
+            f"{ol_adam.item():.4f}",
+            f"{1.0 - om_adam.item() - ol_adam.item():+.5f}",
+            f"{2 * loss_adam / dof:.4f}",
+            "—",
+            f"{t_adam:.3f}",
+        ],
+        [
             "L-BFGS (безусловный)",
-            om_lbfgs.item(),
-            ol_lbfgs.item(),
-            2 * loss_lbfgs / dof,
-            None,
-            t_lbfgs,
-        ),
-        (
+            f"{om_lbfgs.item():.4f}",
+            f"{ol_lbfgs.item():.4f}",
+            f"{1.0 - om_lbfgs.item() - ol_lbfgs.item():+.5f}",
+            f"{2 * loss_lbfgs / dof:.4f}",
+            "—",
+            f"{t_lbfgs:.3f}",
+        ],
+        [
             "Aug. Lagrangian (плоский мир)",
-            om_al.item(),
-            ol_al.item(),
-            2 * loss_al / dof,
-            lam,
-            t_al,
-        ),
+            f"{om_al.item():.4f}",
+            f"{ol_al.item():.4f}",
+            f"{1.0 - om_al.item() - ol_al.item():+.5f}",
+            f"{2 * loss_al / dof:.4f}",
+            f"{lam:+.4f}",
+            f"{t_al:.3f}",
+        ],
     ]
-    for name, om_v, ol_v, red_chi2, lam_v, dt in rows:
-        ok_v = 1.0 - om_v - ol_v
-        lam_str = f"{lam_v:+.4f}" if lam_v is not None else "—"
-        print(
-            f"{name:<29} | {om_v:<8.4f} | {ol_v:<8.4f} | {ok_v:<+9.5f} | "
-            f"{red_chi2:<9.4f} | {lam_str:<17} | {dt:<8.3f}"
-        )
+    print_table(
+        [
+            "Метод оптимизации",
+            "Omega_m",
+            "Omega_L",
+            "Omega_k",
+            "chi2/dof",
+            "Множитель lambda*",
+            "Время, с",
+        ],
+        rows,
+    )
 
     print("\nПроверка условия стационарности KKT в точке плоского мира:")
     print(
@@ -296,9 +195,33 @@ def run_cosmology_benchmark():
     print(f"  Вектор -lambda* grad h(Omega*)        = [{-lam:+.5f}, {-lam:+.5f}]")
     print(f"  Норма невязки ||grad L + lambda* grad h|| = {kkt_residual:.2e}")
 
-    # -----------------------------------------------------------------------
-    # 5. Построение графиков для статьи (3 панели)
-    # -----------------------------------------------------------------------
+    _plot(
+        z,
+        mu_obs,
+        sigma,
+        traj_adam,
+        traj_lbfgs,
+        om_lbfgs,
+        ol_lbfgs,
+        m_lbfgs,
+        om_al,
+        ol_al,
+        m_al,
+        al_lam_hist,
+        al_viol_hist,
+        lam,
+        grad_L,
+        show=show,
+    )
+
+
+def _plot(
+    z, mu_obs, sigma, traj_adam, traj_lbfgs,
+    om_lbfgs, ol_lbfgs, m_lbfgs,
+    om_al, ol_al, m_al,
+    al_lam_hist, al_viol_hist, lam, grad_L,
+    *, show: bool,
+) -> None:
     fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.0), dpi=150)
 
     # --- Панель 1: Контурный ландшафт оврага (Omega_m, Omega_Lambda) и векторы KKT ---
@@ -393,7 +316,7 @@ def run_cosmology_benchmark():
     ax.set_title("Овраг вырождения (Ωm, ΩΛ) и KKT")
     ax.set_xlabel("Плотность материи Ωm")
     ax.set_ylabel("Плотность тёмной энергии ΩΛ")
-    ax.grid(True, linestyle=":", alpha=0.4)
+    style_grid(ax, alpha=0.4)
     ax.legend(loc="upper left", fontsize=7.5)
 
     # --- Панель 2: Диаграмма Хаббла (сверхновые Ia vs космологические модели) ---
@@ -452,7 +375,7 @@ def run_cosmology_benchmark():
     ax.set_title("Диаграмма Хаббла: ускорение Вселенной")
     ax.set_xlabel("Красное смещение z (log scale)")
     ax.set_ylabel("Модуль расстояния μ(z)")
-    ax.grid(True, which="both", linestyle=":", alpha=0.4)
+    style_grid(ax, which="both", alpha=0.4)
     ax.legend(loc="upper left", fontsize=7.5)
 
     # --- Панель 3: Сходимость множителя Лагранжа и невязки ограничения ---
@@ -473,7 +396,7 @@ def run_cosmology_benchmark():
     ax.set_xlabel("Внешняя итерация Augmented Lagrangian")
     ax.set_ylabel("Значение множителя λ", color=color_l)
     ax.tick_params(axis="y", labelcolor=color_l)
-    ax.grid(True, linestyle=":", alpha=0.4)
+    style_grid(ax, alpha=0.4)
 
     ax2 = ax.twinx()
     viol_safe = np.maximum(al_viol_hist, 1e-16)
@@ -494,11 +417,8 @@ def run_cosmology_benchmark():
     ax.legend(lines_all, labels_all, loc="center right", fontsize=8)
     ax.set_title("Двойственный подъём λ_k и точность KKT")
 
-    plt.tight_layout()
-    plt.savefig("supernova_lagrange_benchmark.png")
-    print("\nГрафик сохранён в файл: supernova_lagrange_benchmark.png")
-    plt.show()
+    save_figure(fig, _FIG_PATH, show=show)
 
 
 if __name__ == "__main__":
-    run_cosmology_benchmark()
+    run_benchmark()
